@@ -6,6 +6,34 @@ reasoning without re-deriving it. (This file did not exist before wq#3934 —
 `limpet/tool-catalog.json` noted its absence; it is created here and entries for earlier
 subsystems can be backfilled as those tickets touch it.)
 
+## wq#5417 — OTA firmware update architecture: RAUC over SWUpdate
+
+**D1 — RAUC, not SWUpdate, for OTA updates.** Both are mature open-source update engines
+for embedded Linux. RAUC is chosen because Limpet's primary need is A/B rootfs slot
+management on a single NVMe appliance — RAUC owns that lifecycle end-to-end (slot
+declaration, boot-attempt tracking, rollback) as a cohesive unit, while SWUpdate's
+handler-pipeline model would require assembling equivalent slot logic from scratch. RAUC's
+D-Bus API integrates directly with the agent core. LGPL-2.1 is less restrictive than
+SWUpdate's GPL-2.0 for a product shipping proprietary agent components.
+
+**D2 — A/B rootfs with shared data partition, not full-disk A/B.** The data partition
+(`/opt/limpet`, workspaces, config) is shared between slots and persists across rootfs
+swaps. Only the rootfs is duplicated. This keeps NVMe usage at ~33 GB for the system
+(512 MB ESP + 2×16 GB rootfs) rather than doubling the full disk. Data migration across
+rootfs versions is handled by post-install hooks with forward/backward compatibility
+checks.
+
+**D3 — health-gate rollback, not timer-based.** Rollback is triggered by boot-attempt
+exhaustion (3 attempts) when the `rauc-mark-good` health checks fail — not by a wall-clock
+timer. Health checks verify: meta-server reachable, registry schema compatible, required
+kernel modules loadable. This prevents confirming a slot that boots but can't do RE work.
+
+**D4 — apt for tools, RAUC for platform.** Two update channels coexist: `apt` rolling
+release for tool and agent packages on the mutable data partition, RAUC bundles for
+atomic base-system (rootfs) updates. This reconciles `design/wq4060_limpet_deployment_distro_ux.md`'s
+"apt rolling release with an offline delta bundle" commitment. Full design:
+`design/wq5417_limpet_ota_firmware_update.md`.
+
 ## wq#4511 — multi-agent RE topology: supervisor / static / dynamic
 
 **D1 — the topology is pure wiring, not a wired orchestrator.** Same posture as
