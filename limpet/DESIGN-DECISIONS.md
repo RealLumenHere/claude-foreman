@@ -6,6 +6,43 @@ reasoning without re-deriving it. (This file did not exist before wq#3934 —
 `limpet/tool-catalog.json` noted its absence; it is created here and entries for earlier
 subsystems can be backfilled as those tickets touch it.)
 
+## wq#5417 — OTA firmware update: RAUC over SWUpdate, symmetric A/B
+
+**D1 — RAUC, not SWUpdate, for the on-device update engine.** Both are mature
+GPLv2/LGPL engines with A/B support, but RAUC wins on three Limpet-specific
+axes: native GRUB backend (Limpet ships GRUB/UEFI; SWUpdate routes through EFI
+Boot Guard), mandatory signature verification with no bypass flag (matches the
+appliance threat model), and a D-Bus system service (native Linux IPC for the
+agent TUI and MCP meta-server). SWUpdate's Lua handler extensibility is
+valuable for heterogeneous payloads (MCU, FPGA) but Limpet's update scope is
+OS images and tool packages — standard block handlers suffice. Full comparison:
+`design/wq5417_ota_firmware_update_architecture.md` §1.
+
+**D2 — symmetric A/B rootfs with shared data partition.** Two 24G rootfs slots
+(A, B) on NVMe plus a shared data partition for workspaces, settings, models,
+and the tool registry. 24G is 50% headroom over the ~16G installed footprint.
+Symmetric chosen over asymmetric/recovery because NVMe storage is not
+constrained (256G minimum) and symmetric gives the strongest atomicity: the
+running system is never modified during update. Kernel + initramfs live inside
+each rootfs slot (under `/boot`) so a rollback restores the exact kernel
+validated with that rootfs. `design/wq5417_ota_firmware_update_architecture.md`
+§2.
+
+**D3 — rollback is GRUB retry-counter + limpet health checks.** GRUB's
+`BOOT_<slot>_LEFT` counter (default 3) handles boot failures automatically.
+`limpet-health.service` runs the existing `health.py` probes on boot and
+calls `rauc status mark-good booted` on success; failure within the watchdog
+window means the slot is never confirmed and GRUB falls back. This reuses
+`limpet/health.py` without duplicating probe logic. Manual rollback is
+`rauc status mark-active rootfs.N` + operator-initiated reboot.
+`design/wq5417_ota_firmware_update_architecture.md` §3.
+
+**D4 — RAUC A/B complements, does not replace, atomic_apply.py.** RAUC handles
+OS-image-level atomicity (kernel, packages, rootfs). `atomic_apply.py`
+(wq#4828) handles config-file-level transactions on the shared data partition.
+The two layers are orthogonal: a full system update uses RAUC for the image and
+`atomic_apply` for config migrations.
+
 ## wq#4511 — multi-agent RE topology: supervisor / static / dynamic
 
 **D1 — the topology is pure wiring, not a wired orchestrator.** Same posture as
