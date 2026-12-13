@@ -155,9 +155,15 @@ runtimes:
 
     allowed_archetypes: [str, ...] | all
     denied_lanes: [str, ...]    # ops-apply is denied for every guard.kind != claude_hooks
-    verify_pass: always | by_archetype
+    verify: always | routed
       # always: every diff this runtime authors gets the sonnet verify-pass,
       # as verify_pass.local_author_always does for local models today.
+      # routed: the archetype's own routing decides, as it does for claude today.
+      # The key is `verify`, not `verify_pass`. A key ending in pass, key, token or
+      # secret followed by a 12-character value matches the kv-secret tripwire
+      # (harness/tests/test_masking.py:293), and the first draft of this doc failed
+      # the required suite that way. Phase 1 should name runtimes.yaml keys with
+      # the same care.
 ```
 
 ### Tokens
@@ -219,7 +225,7 @@ These three rows must reproduce today's argv exactly. That is the phase 1 accept
     lands_pr: worker
     allowed_archetypes: all
     denied_lanes: []
-    verify_pass: by_archetype
+    verify: routed
 
   sdk:
     label: Anthropic SDK via LiteLLM
@@ -258,7 +264,7 @@ These three rows must reproduce today's argv exactly. That is the phase 1 accept
     guard: {kind: none, settings: null, sandbox_argv: null, tools_for_worker: false}
     lands_pr: harness
     denied_lanes: [ops-apply]
-    verify_pass: always
+    verify: always
 ```
 
 Notes on the transcription. The `claude` `local_profile` flags and the gateway env for local-pool models stay a property of the model's pool, not of the runtime, as they are today in `build_env`. The claude `run` row puts `{prompt}` directly after `-p`, which is where `build_claude_cmd` puts it. The aider row puts it directly after `--message`.
@@ -310,7 +316,7 @@ Not verified, to be checked with `codex exec --help` on a host that has the CLI 
     lands_pr: harness
     allowed_archetypes: [mechanical-edit, probe-build, standard-engineering]   # never fire-response
     denied_lanes: [ops-apply]
-    verify_pass: always
+    verify: always
 ```
 
 The docs place `--sandbox`, `-C` and `--add-dir` before the `resume` subcommand, and the resume row follows that. The exact position of `--json` and `-` on `resume` and `fork` needs the same `--help` check.
@@ -362,7 +368,7 @@ Opencode is provider-neutral, and that is its use here. Pointed at the LiteLLM g
     lands_pr: harness
     allowed_archetypes: [mechanical-edit, probe-build]
     denied_lanes: [ops-apply]
-    verify_pass: always
+    verify: always
 ```
 
 The row leaves `--auto` out on purpose. With it, opencode approves anything not explicitly denied, and foreman has no deny list in opencode's format yet. Without it, a permission request in a headless run presumably stalls or fails. Which of the two is something the canary must find out. If the answer is "stalls", the row needs an opencode permission config that mirrors the guard's deny list before it can do real work.
@@ -498,7 +504,7 @@ Each phase is one ticket. Only phase 1 is needed for the others to start.
 **Phase 1. Table for the three existing runtimes. No behaviour change.**
 Add `harness/runtimes.yaml` with the claude, sdk and aider rows, `harness/runtimes_spec.py`, and a `lint` subcommand. `RUNTIMES` becomes the table's keys. `build_claude_cmd` and `build_aider_cmd` stay and stay authoritative.
 Acceptance: a golden test renders argv from the table and compares it to the two builders' output for a fixture matrix. The matrix must include cases the table could get wrong: a resume, a `resume_no_prompt`, a local-profile model, no effort, no max-turns, two add-dirs, and a prompt that starts with `--` and contains a quote and a newline. That last case is the one that fails if the free-text token rule is broken.
-Lint rules: every `auth.pool` exists in models.yaml; every `adapter` names a real function; no argv element in any row matches `dangerously|bypass|skip-permissions|--auto$`; `guard.kind != claude_hooks` implies `lands_pr: harness`, `tools_for_worker: false`, `verify_pass: always` and `ops-apply` in `denied_lanes`; `status: dark` rows are not selectable.
+Lint rules: every `auth.pool` exists in models.yaml; every `adapter` names a real function; no argv element in any row matches `dangerously|bypass|skip-permissions|--auto$`; `guard.kind != claude_hooks` implies `lands_pr: harness`, `tools_for_worker: false`, `verify: always` and `ops-apply` in `denied_lanes`; `status: dark` rows are not selectable.
 
 **Phase 2. Replace the branches.**
 `dispatch_gate`, the ops-apply refusal, the `startswith("sdk-")` checks and the `aider_runtime` flags read row fields. The builders become thin calls into the table renderer. Acceptance is the existing fworker test suite plus the phase 1 golden test, unchanged.
