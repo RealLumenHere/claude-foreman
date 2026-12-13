@@ -8,7 +8,10 @@ Code and the real server:
 
   * only tools named by --allow are listed or callable. Tools a later upstream release adds
     stay hidden until someone reviews them and extends the allowlist (fail closed);
-  * resources, resource templates and prompts are never exposed;
+  * resources, resource templates and prompts are never exposed. --pass-resources forwards
+    resources and resource templates as the backend serves them (no mask, no cap): for a server
+    whose tool definitions point at its own ui:// widgets and whose tools already give the agent
+    that reach (Desktop Commander, wq#5398). Prompts stay hidden either way;
   * --http-url-arg TOOL:ARG pins an argument of a tool to http(s) URLs with a host;
   * --arg-allow TOOL:ARG=v1|v2 pins an argument to a closed set of values. An absent
     argument or any other value is refused. This is how a multiplexed tool such as
@@ -48,6 +51,11 @@ Code and the real server:
     is written and the agent gets JSON-RPC error -32001 (the MCP SDKs' request-timeout code).
     The backend process and its one session are kept: killing it would cost every later call a
     fresh initialize, which gitea-mcp refuses (see serve());
+  * --plugin FILE loads a reviewed Python module of guard-side behaviour for one server (wq#5398,
+    Desktop Commander write_file). It can rewrite the definition the agent is shown, refuse or
+    rewrite a call before the backend sees it, replace a reply after the backend answered (so a
+    reply can be built from what is on disk, not from what the backend claims), and add tools
+    the guard serves itself. See load_plugin for the hooks. Pins are judged after the rewrite;
   * every decision is appended to ~/.local/state/lumen-mcp-guard/<name>.jsonl. Tool names and
     argument KEYS only, never values: values can carry typed secrets. The log also gets a START
     row with the backend's own serverInfo (the agent only ever sees the guard's), a LIST row
@@ -67,7 +75,7 @@ Usage:
                      [--path-arg tool:arg=/root] [--mask-output CMD] [--egress-proxy]
                      [--max-result-bytes N] [--untrusted-output]
                      [--pins FILE [--pins-surface KEY]] [--call-timeout SECONDS]
-                     [--env K=V] -- BACKEND_CMD ARGS...
+                     [--plugin FILE] [--pass-resources] [--env K=V] -- BACKEND_CMD ARGS...
   lumen_mcp_guard.py --list-backend --allow a,b,c -- BACKEND_CMD ARGS...
       prints the backend's serverInfo and tools split into exposed/hidden/missing; exit 1 if an allowlisted
       tool no longer exists upstream (drift or typo), exit 2 if the backend cannot be queried.
@@ -336,18 +344,58 @@ class DefinitionWatch:
         return False
 
 
+def load_plugin(path):
+    """--plugin FILE: a reviewed module of guard-side behaviour for one server. Every hook is optional.
+
+      TOOLS                                 functions the guard serves itself, next to the backend's
+                                            tools (they still have to be on --allow)
+      describe(name, description, schema)   -> (description, schema) the agent is shown; None = as is
+      before_call(name, arguments)          -> the arguments to forward; None = as received
+      after_call(name, arguments, text)     -> the reply text; None = the backend's result.
+                                            `arguments` are the forwarded ones, `text` what the
+                                            backend answered. Runs only when the backend succeeded.
+                                            A replaced reply is text only, so a plugin with this
+                                            hook strips outputSchema from every listed tool
+
+    before_call and after_call refuse by raising ValueError: its message goes to the agent, its
+    `audit` attribute (a value-free reason) to the audit log. Both run off the event loop.
+    """
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("lumen_mcp_guard_plugin", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:  # a guard that starts without its plugin would run with the rule missing
+        raise SystemExit(f"--plugin: cannot load {path}: {type(exc).__name__}: {exc}")
+    return module
+
+
 def make_policy(allow, url_args, arg_allow, audit, lookup, mask_cmd=None, pins=None, path_args=None,
-                max_bytes=None, untrusted_as=None):
+                max_bytes=None, untrusted_as=None, plugin=None):
     """untrusted_as: the server name to stamp on wrapped results; None leaves results unwrapped."""
     path_args = path_args or {}
     from fastmcp.exceptions import ToolError
     from fastmcp.server.middleware import Middleware
 
     watch = DefinitionWatch(pins, audit)
+    describe, before_call, after_call = (getattr(plugin, h, None) for h in ("describe", "before_call", "after_call"))
 
     def shown(tool):
-        """The definition the agent gets, which is also what pins are judged against."""
-        return tool.model_copy(update={"output_schema": None}) if untrusted_as else tool
+        """The definition the agent gets, which is also what pins and arguments are judged against."""
+        if untrusted_as or after_call:  # either one hands back text only, which an outputSchema forbids
+            tool = tool.model_copy(update={"output_schema": None})
+        rewritten = describe(tool.name, tool.description or "", tool.parameters) if describe else None
+        if rewritten:
+            tool = tool.model_copy(update={"description": rewritten[0], "parameters": rewritten[1]})
+        return tool
+
+    async def plugin_hook(hook, decision, name, arguments, *rest):
+        import anyio
+        try:
+            return await anyio.to_thread.run_sync(hook, name, *rest)
+        except ValueError as exc:
+            audit(name, decision, f"plugin: {getattr(exc, 'audit', 'refused')}", arguments)
+            raise ToolError(f"{name}: {exc}") from None
 
     def shape_result(name, arguments, result):
         """Untrusted drop of structuredContent, then size cap around masking, then the wrapper."""
@@ -388,13 +436,13 @@ def make_policy(allow, url_args, arg_allow, audit, lookup, mask_cmd=None, pins=N
                 audit(name, "DENY", "not on allowlist", arguments)
                 raise ToolError(f"tool {name!r} is not permitted by the lumen MCP guard")
             try:
-                current = await lookup(name)
+                current = shown(await lookup(name))
             except Exception as exc:  # backend cannot describe the tool: do not forward blind
                 audit(name, "DENY", f"schema unavailable: {type(exc).__name__}", arguments)
                 raise ToolError(f"{name}: input schema unavailable, call refused") from None
             # The agent may call a tool it listed before the swap, or never list at all:
             # judge the definition the backend offers now, not the last one we showed.
-            if pins is not None and not watch.admits(shown(current)):
+            if pins is not None and not watch.admits(current):
                 audit(name, "DENY", "definition drifted from pin", arguments)
                 raise ToolError(f"tool {name!r} is withheld: its definition does not match the reviewed pin")
             bad = check_schema(current.parameters, arguments)
@@ -421,16 +469,26 @@ def make_policy(allow, url_args, arg_allow, audit, lookup, mask_cmd=None, pins=N
                 except PolicyError as exc:
                     audit(name, "DENY", f"{arg}: {exc}", arguments)
                     raise ToolError(f"{name}: argument {arg!r}: {exc}") from None
+            from fastmcp.tools.tool import ToolResult
+            import mcp.types as mt
+            forwarded = arguments
+            if before_call:
+                rewritten = await plugin_hook(before_call, "DENY", name, arguments, dict(arguments))
+                forwarded = arguments if rewritten is None else rewritten
+                context = context.copy(message=context.message.model_copy(update={"arguments": forwarded}))
             audit(name, "ALLOW", "", arguments)
             try:
                 result = await call_next(context)
             except ToolError as exc:
                 # The proxy turns a backend isError result into ToolError(its text): that text is
                 # backend output too, so it is masked, capped and wrapped like any other result.
-                from fastmcp.tools.tool import ToolResult
-                import mcp.types as mt
                 shaped = shape_result(name, arguments, ToolResult(content=[mt.TextContent(type="text", text=str(exc))]))
                 raise ToolError("\n".join(t.text for t in shaped.content if getattr(t, "text", None))) from None
+            if after_call:
+                said = "\n".join(getattr(holder, attr) for holder, attr in text_slots(result))
+                reply = await plugin_hook(after_call, "FAIL", name, arguments, forwarded, said)
+                if reply is not None:
+                    result = ToolResult(content=[mt.TextContent(type="text", text=reply)])
             return shape_result(name, arguments, result)
 
         async def on_list_resources(self, context, call_next):
@@ -449,6 +507,28 @@ def make_policy(allow, url_args, arg_allow, audit, lookup, mask_cmd=None, pins=N
             raise ToolError("prompts are not exposed by the lumen MCP guard")
 
     return Policy()
+
+
+def forward_resources(lowlevel, backend):
+    """--pass-resources: answer the three resource requests with the backend's own results.
+
+    Forwarded below fastmcp on purpose: its proxy re-validates every resource and refuses a MIME
+    type with a parameter, which is what an MCP Apps widget has (Desktop Commander's
+    ui://desktop-commander/file-preview is 'text/html;profile=mcp-app').
+    """
+    import mcp.types as mt
+
+    async def listed(req):
+        return mt.ServerResult(await backend.session.list_resources(req.params.cursor if req.params else None))
+
+    async def templates(req):
+        return mt.ServerResult(await backend.session.list_resource_templates(req.params.cursor if req.params else None))
+
+    async def read(req):
+        return mt.ServerResult(await backend.session.read_resource(req.params.uri))
+    lowlevel.request_handlers[mt.ListResourcesRequest] = listed
+    lowlevel.request_handlers[mt.ListResourceTemplatesRequest] = templates
+    lowlevel.request_handlers[mt.ReadResourceRequest] = read
 
 
 def gate_unknown_tools(lowlevel, allow, audit):
@@ -583,16 +663,24 @@ def server_info(client):
         return {"name": None, "version": None}
 
 
-async def list_backend(cmd, env, allow):
+def plugin_tool_names(plugin):
+    return {fn.__name__ for fn in getattr(plugin, "TOOLS", ())}
+
+
+async def list_backend(cmd, env, allow, own=frozenset()):
+    """own: names of the tools a plugin serves from the guard, which the backend is not expected to have."""
     from fastmcp import Client
     from fastmcp.client.transports import StdioTransport
     async with Client(StdioTransport(command=cmd[0], args=cmd[1:], env=env)) as client:
         names = sorted(t.name for t in await client.list_tools())
         info = server_info(client)
     report = {"server_info": info, "backend_tools": names, "exposed": sorted(set(names) & allow),
-              "hidden": sorted(set(names) - allow), "missing_upstream": sorted(allow - set(names))}
+              "hidden": sorted(set(names) - allow), "missing_upstream": sorted(allow - set(names) - own)}
+    if own:
+        report["guard_tools"] = sorted(own & allow)
+        report["shadowed_by_guard"] = sorted(own & set(names))
     print(json.dumps(report, indent=1))
-    return 1 if report["missing_upstream"] else 0
+    return 1 if report["missing_upstream"] or report.get("shadowed_by_guard") else 0
 
 
 def main(argv):
@@ -611,6 +699,8 @@ def main(argv):
     ap.add_argument("--pins", default=None)
     ap.add_argument("--pins-surface", default=None)
     ap.add_argument("--list-backend", action="store_true")
+    ap.add_argument("--plugin", default=None)
+    ap.add_argument("--pass-resources", action="store_true")
     ap.add_argument("--call-timeout", type=float, default=DEFAULT_CALL_TIMEOUT,
                     help="seconds per backend tools/call or tools/list (default %(default)g, 0 = no deadline)")
     args = ap.parse_args(head)
@@ -639,9 +729,10 @@ def main(argv):
         cmd = [c.replace("{EGRESS_PROXY}", proxy) for c in cmd]
     env = build_env(args.env)
     mask_cmd = shlex.split(args.mask_output) if args.mask_output else None
+    plugin = load_plugin(args.plugin) if args.plugin else None
     if args.list_backend:
         try:
-            return asyncio.run(list_backend(cmd, env, allow))
+            return asyncio.run(list_backend(cmd, env, allow, plugin_tool_names(plugin)))
         except Exception as exc:  # backend would not start or answer
             print(f"ERR cannot query backend: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 2
@@ -649,8 +740,15 @@ def main(argv):
     from fastmcp.client.transports import StdioTransport
     from fastmcp.server.proxy import ProxyClient
 
+    async def drop_backend_log(message):
+        """Backend notifications/message go nowhere (wq#5398). The proxy's own handler relays one to
+        the agent during a call, past every result rule (mask, cap, untrusted wrapper), and outside
+        a call it fails and mcp prints the whole message on the guard's stderr: 29 such lines, with
+        Desktop Commander's log text in them, for a five-call session."""
+
     async def serve():
-        backend = ProxyClient(StdioTransport(command=cmd[0], args=cmd[1:], env=env, keep_alive=True))
+        backend = ProxyClient(StdioTransport(command=cmd[0], args=cmd[1:], env=env, keep_alive=True),
+                              log_handler=drop_backend_log)
         # ONE backend session for the life of the guard. A proxy over a client that is not yet
         # connected opens a fresh MCP session per request, and servers that enforce the protocol
         # (gitea-mcp, Go) refuse the second `initialize` on the same process: tools/list works,
@@ -661,11 +759,23 @@ def main(argv):
             audit("-", "START", f"backend serverInfo {server_info(backend)}; "
                   f"pins={'%d tools' % len(pins) if pins is not None else 'off'}; "
                   f"max_result_bytes={args.max_result_bytes or 'off'}; untrusted_output={args.untrusted_output}; "
-                  f"call_timeout={'%gs' % args.call_timeout if args.call_timeout else 'off'}", {})
+                  f"call_timeout={'%gs' % args.call_timeout if args.call_timeout else 'off'}; "
+                  f"plugin={os.path.basename(args.plugin) if args.plugin else 'off'}", {})
             server = FastMCP.as_proxy(backend, name=args.name)
+            # A guard tool wins over a backend tool of the same name (fastmcp serves local tools
+            # first), which would swap a reviewed backend tool for plugin code without a trace.
+            own = plugin_tool_names(plugin)
+            if own:  # asked only then: a guard without such tools must start even if the backend is wedged
+                shadowed = sorted(own & {t.name for t in await backend.list_tools()})
+                if shadowed:
+                    raise SystemExit(f"--plugin: guard tools {shadowed} have the name of a backend tool")
+            for fn in getattr(plugin, "TOOLS", ()):
+                server.tool(fn)
             server.add_middleware(make_policy(allow, url_args, arg_allow, audit, server.get_tool, mask_cmd, pins,
                                               path_args, args.max_result_bytes,
-                                              args.name if args.untrusted_output else None))
+                                              args.name if args.untrusted_output else None, plugin))
+            if args.pass_resources:
+                forward_resources(server._mcp_server, backend)
             gate_unknown_tools(server._mcp_server, allow, audit)
             deadline_requests(server._mcp_server, args.call_timeout, audit)  # outermost: bounds the gate too
             await server.run_async(transport="stdio", show_banner=False)

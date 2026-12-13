@@ -55,7 +55,14 @@ servers can mutate Gitea, run containers, read the fleet DB or open arbitrary UR
   file or missing entry refuses to start. Without `--pins`, a changed definition passes but gets a `CHANGED` row.
   A guard sees one server only; tool names shared across servers are checked over the pin files by
   `ops/wq4945-mcp-name-collisions/mcp_pin_check.py collisions` (wq#4945);
-- resources and prompts are never exposed; the audit log `~/.local/state/lumen-mcp-guard/<name>.jsonl`
+- `--plugin FILE` (wq#5398) loads a reviewed Python module of behaviour for one server: `describe` rewrites
+  the definition the agent is shown (pins are judged after it), `before_call` refuses or rewrites a call,
+  `after_call` replaces the reply once the backend answered, `TOOLS` are served by the guard itself (still
+  subject to `--allow`; one named like a backend tool refuses to start). Used by Desktop Commander,
+  `ops/wq5398-commander-write-guard`;
+- `--pass-resources` (wq#5398) forwards resources and resource templates as the backend serves them, for a
+  server whose tool definitions point at its own `ui://` widgets. Backend log notifications are dropped;
+- resources and prompts are never exposed otherwise; the audit log `~/.local/state/lumen-mcp-guard/<name>.jsonl`
   records tool names and argument KEYS only, never values, plus a `START` row with the backend's own
   serverInfo (the agent only sees the guard's) and a `LIST` row when the backend's tool names change;
 - the backend gets the caller's env minus code-load variables (wq#4944, audit F4): `PYTHON*`, `LD_*`,
