@@ -21,6 +21,14 @@ of this. Re-enabling the timers is a decision. Whoever makes it adds
 `venabled`/`vactive`/`vtimer_scheduled` back to the verify block. Test:
 `ops/tests/test_wq5253_retired_verify.py`.
 
+## Pre-flight gate: wq#1588 D2 (wq#5347)
+
+`python3 audit_fallback_chains.py /home/lumen/agent/litellm_config.yaml` must exit 0 before a
+gateway restart. It runs `check_recipe.py`: no local or free rung may fall back to a paid one, in
+`fallbacks`, `context_window_fallbacks`, `content_policy_fallbacks` or `default_fallbacks`. wq#1617
+`merge_litellm_fragment.py` refuses a candidate that fails it. The wq#1406 ordering rule now only
+prints notes. This part is live; the RETIRED status above is about the tripwire timer.
+
 ## Components
 
 | File | Deploy target | Purpose |

@@ -1,0 +1,51 @@
+# wq#5347. Read by check_recipe.py only; auto-dispatch does not read it (mode off). Structure borrowed from vllm-sr/routing-recipe/v1
+# (vllm-project/semantic-router recipes/SCHEMA.md @ bff206d); vllm-sr itself is NOT used.
+# LiteLLM stays the only gateway. Model chains stay in foreman/research/models.yaml.
+schema: lumen/auto-dispatch-recipe/v0
+id: auto-dispatch
+version: 0.1.0
+mode: "off"                     # off | shadow (log only) | enforce
+
+# Levels, cheapest first. A level has exactly one cost class.
+levels:
+  local:   {cost_class: local,        worker: false}   # worker:false = wq#2583, 0/166 local successes
+  free:    {cost_class: free,         worker: false}
+  fast:    {cost_class: subscription, worker: true}
+  general: {cost_class: subscription, worker: true}
+  strong:  {cost_class: subscription, worker: true}
+  max:     {cost_class: subscription, worker: true}
+
+# wq#1588 D2 (STRICT). may_fall_to lists every class an AUTOMATIC move may land on: failover,
+# retry, context-window fallback, content-policy fallback, attempt-count escalation.
+# terminal: true = may_fall_to holds only the class itself; exhausted means stop.
+cost_classes:
+  local:        {terminal: true,  may_fall_to: [local], on_exhausted: block}
+  free:         {terminal: true,  may_fall_to: [free],  on_exhausted: block}
+  subscription: {terminal: false, may_fall_to: [subscription], on_exhausted: block}
+  paid:         {terminal: false, may_fall_to: [paid, free, local], on_exhausted: block}
+
+# Upstream has ONE ladder from free to max, and its `escalate` climbs it. That is a free->paid
+# edge, so it is split: one ladder per side of the boundary, none crossing it.
+ladders:
+  local: [local]
+  free:  [free]
+  cloud: [fast, general, strong, max]
+
+# Gateway model groups by level. Class is checked against the live LiteLLM entry, never the
+# name: `openrouter-free` was paid DeepSeek all along; now openrouter-deepseek-flash.
+slots:
+  local: [nun1-qwen25coder7b, nun1-qwen3-8b, lumen-lfm2-1b]
+  free:  [groq-gpt-oss-120b, or-free-nemotron-ultra, groq-qwen3.8-27b, or-free-router]
+
+# Archetype -> ladder. The rungs come from models.yaml routing:, not from here.
+bindings:
+  default: {ladder: cloud, chain: manifest}
+
+# Upstream `decision_model` + `judgment`. Advisory: picks an archetype, never a model.
+decision_model:
+  candidate: null                # e.g. d3-mini; set only after an eval
+  on_error: classify_archetype   # today's router.py classifier: timeout, HTTP error, bad answer
+  min_confidence: null           # from calibration on our tickets; null = never act
+  questions:
+    archetype: {type: choice, options: manifest}
+    security:  {type: noul, effect: add_only}   # may add the security exclusion, never clear it

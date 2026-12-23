@@ -129,5 +129,23 @@ class TestMainCLI(unittest.TestCase):
             self.assertEqual(main(["check", live_path, safe_path]), 0)
 
 
+class TestD2Gate(unittest.TestCase):
+    def test_check_and_merge_refuse_a_local_to_paid_context_window_edge(self):
+        import tempfile
+        import yaml
+        cfg = {"model_list": [
+            _entry("small", litellm_params={"model": "ollama/x", "api_base": "http://127.0.0.1:11434"}),
+            _entry("metered")],
+            "router_settings": {"context_window_fallbacks": [{"small": ["metered"]}]}}
+        with tempfile.TemporaryDirectory() as d:
+            p, frag = os.path.join(d, "c.yaml"), os.path.join(d, "f.yaml")
+            for path, body in ((p, cfg), (frag, {"model_list": []})):
+                with open(path, "w") as f:
+                    yaml.safe_dump(body, f)
+            self.assertEqual(main(["check", p, p]), 1)
+            self.assertEqual(main(["merge", p, frag, "-o", os.path.join(d, "o.yaml")]), 1)
+            self.assertFalse(os.path.exists(os.path.join(d, "o.yaml")))
+
+
 if __name__ == "__main__":
     unittest.main()

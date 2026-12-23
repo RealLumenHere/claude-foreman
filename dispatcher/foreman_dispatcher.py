@@ -1322,7 +1322,8 @@ def handle_spawn_loop(state, tid, lane, info, dry_run, log, t=None):
             reason = spawn_loop_guard.block_reason((t or {}).get("notes"))
             model = (t or {}).get("model")
             if dry_run:
-                verb = "would_escalate" if router.is_local_rung(model) else "would_block"
+                verb = ("would_escalate" if router.ESCALATE_OFF_LOCAL_ENABLED
+                        and router.is_local_rung(model) else "would_block")
                 log.emit(verb, ticket=tid, lane=lane, reason=reason)
             else:
                 if router.is_local_rung(model):

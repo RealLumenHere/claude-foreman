@@ -36,7 +36,10 @@ access to /home/lumen/agent — same convention as wq#897/wq#1299/wq#1406):
         fragments/minimax-m3.yaml -o /tmp/litellm_config.yaml.merged
 """
 import argparse
+import os
 import sys
+
+D2_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "wq1406-paid-fallback-guard")
 
 PRICING_KEYS = (
     "input_cost_per_token",
@@ -150,6 +153,22 @@ def _dump_yaml(config: dict) -> str:
     return yaml.safe_dump(config, sort_keys=False)
 
 
+def d2_violations(config: dict) -> list[str]:
+    """wq#1588 D2 edges in `config` (gateway side only: the recipe's slots may name retired rungs)."""
+    if D2_DIR not in sys.path:
+        sys.path.insert(0, D2_DIR)
+    import check_recipe
+    recipe = _load_yaml(os.path.join(D2_DIR, "auto-dispatch.recipe.yaml"))
+    return [v for v in check_recipe.check(recipe, config) if v.startswith("gateway:")]
+
+
+def _refuse_d2(config: dict) -> bool:
+    bad = d2_violations(config)
+    for v in bad:
+        print(f"REFUSED (wq#1588 D2): {v}")
+    return bool(bad)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -174,6 +193,8 @@ def main(argv: list[str]) -> int:
             for d in dropped:
                 print(f"  {d['model_name']}: {d['dropped_keys']}")
             return 1
+        if _refuse_d2(candidate_config):
+            return 1
         print(f"OK: {args.candidate} does not drop any pricing key {args.live} currently has.")
         return 0
 
@@ -184,6 +205,8 @@ def main(argv: list[str]) -> int:
             merged = merge_fragment(live_config, fragment_config)
         except ValueError as exc:
             print(f"REFUSED: {exc}")
+            return 1
+        if _refuse_d2(merged):
             return 1
         text = _dump_yaml(merged)
         if args.output:

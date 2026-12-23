@@ -87,5 +87,32 @@ class TestRunAudit(unittest.TestCase):
         self.assertNotIn("typo-target", group_classification(config))
 
 
+class TestMainGatesOnD2(unittest.TestCase):
+    """wq#5347: exit code follows wq#1588 D2, not the old ordering rule."""
+    def _exit(self, router_settings):
+        import tempfile
+        import yaml
+        from audit_fallback_chains import HERE, main
+        with open(os.path.join(HERE, "auto-dispatch.recipe.yaml")) as f:
+            slots = yaml.safe_load(f)["slots"]
+        ml = [{"model_name": n, "litellm_params": {"model": "ollama/x", "api_base": "http://127.0.0.1:1"}}
+              for n in slots["local"]]
+        ml += [{"model_name": n, "litellm_params": {"model": "groq/x"},
+                "model_info": {"input_cost_per_token": 0, "output_cost_per_token": 0}} for n in slots["free"]]
+        ml += [{"model_name": n, "litellm_params": {"model": "deepseek/x"}} for n in ("p1", "p2")]
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+            yaml.safe_dump({"model_list": ml, "router_settings": router_settings}, f)
+            f.flush()
+            return main([f.name])
+
+    def test_paid_to_paid_passes(self):
+        self.assertEqual(self._exit({"fallbacks": [{"p1": ["p2"]}]}), 0)
+
+    def test_local_or_free_to_paid_fails_in_every_list(self):
+        for kind in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+            for src in ("lumen-lfm2-1b", "groq-gpt-oss-120b"):
+                self.assertEqual(self._exit({kind: [{src: ["p1"]}]}), 1, (kind, src))
+
+
 if __name__ == "__main__":
     unittest.main()

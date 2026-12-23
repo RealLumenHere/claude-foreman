@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""wq#1406 — audit every fallback chain in the live LiteLLM proxy config for a
+"""LiteLLM config pre-flight. THE GATE is wq#1588 D2 (check_recipe.py, wq#5347): no local or
+free rung may fall back to a paid one, in any fallback list. Run it before every restart.
+
+The original wq#1406 ordering rule below allowed local -> paid as a last resort, which D2
+forbids, and flags paid -> paid. It is still printed, as notes that do not set the exit code.
+
+wq#1406 — audit every fallback chain in the live LiteLLM proxy config for a
 silent PAID-first fallback (the DeepSeek/LPP runaway class: Sep 1-2 2026,
 Cerebras 402'd, LPP fell through to deepseek-v4-flash, $23/day, no cap/alert).
 
@@ -16,11 +22,15 @@ wq#897/wq#911/wq#948/wq#1299; see README.md):
 
     python3 audit_fallback_chains.py /home/lumen/agent/litellm_config.yaml
 
-Exits 1 if any chain violates the rule, 0 otherwise. Prints a human report;
+Exits 1 on any D2 violation, 0 otherwise. Prints a human report;
 --json emits the same findings as machine-readable JSON.
 """
 import json
+import os
 import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 
 # Cloud providers that bill per token. Matches the ticket's named list
 # (deepseek/openrouter/mistral/anthropic/openai) plus cerebras: the incident
@@ -132,15 +142,18 @@ def main(argv: list[str]) -> int:
     with open(args[0]) as f:
         config = yaml.safe_load(f)
 
-    violations = run_audit(config)
+    import check_recipe
+    with open(os.path.join(HERE, "auto-dispatch.recipe.yaml")) as f:
+        violations = check_recipe.check(yaml.safe_load(f), config)
+    notes = run_audit(config)
     if as_json:
-        print(json.dumps(violations, indent=2))
+        print(json.dumps({"d2_violations": violations, "ordering_notes": notes}, indent=2))
     else:
-        if not violations:
-            print("OK: no fallback chain reaches a paid model before a free/local one.")
+        for n in notes:
+            print(f"note: {n['reason']}")
         for v in violations:
-            print(f"VIOLATION: {v['reason']}")
-        print(f"\n{len(violations)} violation(s).")
+            print(f"VIOLATION: {v}")
+        print(f"\nD2: {len(violations)} violation(s). Ordering notes: {len(notes)}.")
     return 1 if violations else 0
 
 

@@ -1367,6 +1367,17 @@ def test_is_local_rung_matches_fworker_is_local_rung():
 # wq#2581: router.escalate_off_local -- hands an exhausted local-rung ticket to the next
 # non-local rung in its archetype chain instead of leaving it for a caller to block.
 
+def test_escalate_off_local_is_off_and_touches_nothing(monkeypatch):
+    """wq#1588 D2: local is terminal. The live default must not read or edit the ticket."""
+    def boom(*a, **k):
+        raise AssertionError("escalate_off_local touched the ticket while disabled")
+    monkeypatch.setattr(router, "wq_show", boom)
+    monkeypatch.setattr(router, "wq", boom)
+    escalated, detail = router.escalate_off_local(9000, reason="FALSE_COMPLETE")
+    assert escalated is False
+    assert "disabled" in detail
+
+
 def _stub_wq_show(monkeypatch, ticket):
     monkeypatch.setattr(router, "wq_show", lambda tid: dict(ticket))
 
@@ -1386,6 +1397,7 @@ def _capture_wq_calls(monkeypatch):
 
 
 def test_escalate_off_local_writes_next_rung_and_releases(monkeypatch):
+    monkeypatch.setattr(router, "ESCALATE_OFF_LOCAL_ENABLED", True)
     ticket = {"id": 9001, "archetype": "mechanical-edit", "notes": ""}
     _stub_wq_show(monkeypatch, ticket)
     calls = _capture_wq_calls(monkeypatch)
@@ -1410,6 +1422,7 @@ def test_escalate_off_local_writes_next_rung_and_releases(monkeypatch):
 
 
 def test_escalate_off_local_is_idempotent_per_ticket(monkeypatch):
+    monkeypatch.setattr(router, "ESCALATE_OFF_LOCAL_ENABLED", True)
     ticket = {"id": 9002, "archetype": "mechanical-edit",
               "notes": f"{router.ESCALATED_MARKER}claude-sonnet-5@low after FALSE_COMPLETE"}
     _stub_wq_show(monkeypatch, ticket)
@@ -1423,6 +1436,7 @@ def test_escalate_off_local_is_idempotent_per_ticket(monkeypatch):
 
 
 def test_escalate_off_local_declines_with_no_archetype(monkeypatch):
+    monkeypatch.setattr(router, "ESCALATE_OFF_LOCAL_ENABLED", True)
     ticket = {"id": 9003, "archetype": None, "notes": ""}
     _stub_wq_show(monkeypatch, ticket)
     calls = _capture_wq_calls(monkeypatch)

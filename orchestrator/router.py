@@ -1223,6 +1223,10 @@ def is_local_rung(model):
     return bool(model) and any(model.startswith(m) for m in LOCAL_RUNG_MODELS)
 
 
+# wq#1588 D2 / wq#5347 (Frank, 2026-12-22): OFF. An exhausted local ticket blocks; it is never
+# moved to a cloud rung automatically. Read by escalate_off_local and foreman_dispatcher.py.
+ESCALATE_OFF_LOCAL_ENABLED = False
+
 ESCALATED_MARKER = "ESCALATED local->"   # wq#2581: notes substring, the idempotence guard
 
 
@@ -1249,6 +1253,8 @@ def escalate_off_local(ticket_id, reason, manifest=None):
     escalate to (chain has no rung after local, or nothing local to escalate FROM) or
     the ticket was already escalated once. A caller still blocks as normal on False.
     """
+    if not ESCALATE_OFF_LOCAL_ENABLED:
+        return False, "local escalation disabled (wq#1588 D2: local is terminal)"
     t = wq_show(ticket_id)
     if ESCALATED_MARKER in (t.get("notes") or ""):
         return False, "already escalated once (notes marker present)"
