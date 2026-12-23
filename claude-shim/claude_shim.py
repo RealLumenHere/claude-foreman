@@ -189,6 +189,7 @@ def _call_claude(model_alias: str, system_prompt: str, prompt: str) -> tuple:
         "--mcp-config", '{"mcpServers":{}}',
         "--tools", "",
         "--no-session-persistence",
+        "--settings", '{"enabledPlugins":{"superpowers@claude-plugins-official":false}}',
         prompt,
     ]
     acquired = _sem.acquire(timeout=QUEUE_WAIT_S)

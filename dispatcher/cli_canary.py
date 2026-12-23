@@ -186,7 +186,8 @@ def _probe_env():
 
 def probe(model, bin_path=None):
     cmd = [bin_path or claude_bin(), "-p", PROMPT, "--model", model, "--max-turns", "1",
-           "--output-format", "json"]
+           "--output-format", "json",
+           "--settings", '{"enabledPlugins":{"superpowers@claude-plugins-official":false}}']
     # an empty dir outside /home/lumen: no project CLAUDE.md for the model to act on, so it
     # answers instead of reaching for a tool (a worktree cwd hit error_max_turns)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="cli-canary.") as cwd:

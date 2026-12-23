@@ -5511,7 +5511,8 @@ def _acceptance_model_call():
         return None
 
     def call(prompt):
-        p = subprocess.run(["claude", "-p", prompt, "--model", model],
+        p = subprocess.run(["claude", "-p", prompt, "--model", model,
+                            "--settings", '{"enabledPlugins":{"superpowers@claude-plugins-official":false}}'],
                            capture_output=True, text=True, timeout=180)
         if p.returncode != 0:
             raise RuntimeError(f"derivation model exited {p.returncode}: {p.stderr[:200]}")
