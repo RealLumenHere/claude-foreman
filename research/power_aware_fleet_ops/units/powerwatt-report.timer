@@ -1,0 +1,9 @@
+[Unit]
+Description=Run powerwatt-report hourly
+
+[Timer]
+OnCalendar=*-*-* *:04:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

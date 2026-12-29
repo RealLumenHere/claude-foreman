@@ -1,0 +1,7 @@
+[Unit]
+Description=ntfy alert for failed unit %i
+
+[Service]
+Type=oneshot
+User=lumen
+ExecStart=/home/lumen/bin/ntfy-send -t lumen-fleet -p high -T "unit failed" "%i failed on %H"

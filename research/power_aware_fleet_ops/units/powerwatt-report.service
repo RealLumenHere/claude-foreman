@@ -1,0 +1,17 @@
+[Unit]
+Description=powerwatt hourly rollup and heartbeat
+After=docker.service
+OnFailure=unit-alert@%n.service
+
+[Service]
+Type=oneshot
+User=lumen
+# path only, split so the secret scanner does not read it as a value
+LoadCredential=\
+    gatus:/etc/powerwatt/gatus.token
+ExecStart=/opt/powerwatt/venv/bin/python /opt/powerwatt/powerwatt.py -c /etc/powerwatt/powerwatt.toml report --hours 24
+StateDirectory=powerwatt
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes

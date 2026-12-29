@@ -1,0 +1,26 @@
+[Unit]
+Description=powerwatt sampler
+After=network-online.target
+Wants=network-online.target
+OnFailure=unit-alert@%n.service
+StartLimitIntervalSec=15min
+StartLimitBurst=10
+
+[Service]
+Type=notify
+User=lumen
+ExecStart=/opt/powerwatt/venv/bin/python /opt/powerwatt/powerwatt.py -c /etc/powerwatt/powerwatt.toml sample
+# Plug meters only: add a load-credential directive with id "tapo" for /etc/powerwatt/tapo.cred
+# (two lines, user name then password; root:root 0600).
+StateDirectory=powerwatt
+WatchdogSec=120
+Restart=always
+RestartMode=direct
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run nodesleep every minute
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

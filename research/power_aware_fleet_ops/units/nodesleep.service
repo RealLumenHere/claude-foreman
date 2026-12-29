@@ -1,0 +1,10 @@
+[Unit]
+Description=nodesleep evaluation pass
+OnFailure=unit-alert@%n.service
+
+[Service]
+Type=oneshot
+User=lumen
+# Dry-run. Add --arm only after a week of clean dry-run logs and a proven wake.
+ExecStart=/opt/powerwatt/venv/bin/python /opt/powerwatt/nodesleep.py -c /etc/powerwatt/powerwatt.toml run
+StateDirectory=nodesleep

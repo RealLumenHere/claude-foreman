@@ -1,0 +1,40 @@
+# Real values for nun1 (BC-250). Plug entries for other nodes are commented out on purpose.
+db = "/var/lib/powerwatt/powerwatt.sqlite3"
+state_dir = "/var/lib/nodesleep"
+interval_s = 15
+max_gap_s = 60
+keep_raw_days = 14
+litellm_psql = ["docker", "exec", "-i", "lumen-pgvector", "sh", "-c", "psql -qAt -F'|' -U \"$POSTGRES_USER\" -d litellm"]
+queue_db = "/home/lumen/agents/work-queue/queue.db"
+probe_max_tokens = 16      # completions this small are health probes; -1 once probes have their own key
+probe_aliases = []
+gatus_url = "http://127.0.0.1:8418"
+gatus_key = "power_powerwatt"
+
+[rate]                     # PG&E E-TOU-C from 2026-06-01, before baseline credit. Check your bill.
+timezone = "America/Los_Angeles"
+summer_months = [6, 7, 8, 9]
+peak_hours = [16, 17, 18, 19, 20]
+review_by = "2027-01-01"
+summer = { peak = 0.52240, offpeak = 0.39940 }
+winter = { peak = 0.39757, offpeak = 0.36757 }
+
+[node.nun1]
+meter = "command"
+command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "nun1", "cat /sys/class/drm/card0/device/hwmon/hwmon*/power1_average"]
+scale = 1e-6               # microwatts
+scope = "apu-ppt"          # chip package only: a lower bound, NOT wall power
+idle_w = 31.0
+api_bases = ["http://192.168.8.150:11434", "http://100.122.44.81:11434"]
+sleep = false              # leave false until S5 Wake-on-LAN has been proven on this board
+ssh = "nun1"
+address = "192.168.8.150"
+wake = ["/home/lumen/bin/wake-nun1"]
+idle_minutes = 30
+passes = 5
+
+# A smart plug instead (wall watts). KLAP: meter = "kasa". TPAP: meter = "tpap".
+# [node.example]
+# meter = "kasa"
+# plug_host = "192.0.2.10"
+# scope = "wall"
