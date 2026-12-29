@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tiny Whale bench receipt v1",
+  "type": "object",
+  "required": ["schema", "captured_at", "system", "cpu", "memory", "storage", "battery",
+               "display", "io", "checks", "locks", "verdict", "duration_s"],
+  "properties": {
+    "schema": {"const": "tw-receipt/1"},
+    "captured_at": {"type": "string", "format": "date-time"},
+    "system": {"type": "object", "required": ["vendor", "product", "serial"]},
+    "cpu": {"type": "object", "required": ["model", "threads"]},
+    "memory": {"type": "object", "required": ["total_mib", "modules", "test"],
+      "properties": {"test": {"type": "object", "properties": {
+        "result": {"enum": ["pass", "fail", "no_errors_in_window", "not_run"]}}}}},
+    "storage": {"type": "array", "items": {"type": "object",
+      "required": ["dev", "model", "serial", "bytes", "passed", "verdict"],
+      "properties": {"verdict": {"enum": ["pass", "warn", "fail", "unknown"]},
+                     "hdd": {"type": "boolean"},
+                     "percent_used": {"type": ["integer", "null"], "minimum": 0}}}},
+    "battery": {"type": "array", "items": {"type": "object", "required": ["health_pct"],
+      "properties": {"health_pct": {"type": ["number", "null"]}, "cycles": {"type": ["integer", "null"]}}}},
+    "display": {"type": "array", "items": {"type": "object", "required": ["connector", "internal"]}},
+    "io": {"type": "object"},
+    "checks": {"type": "object"},
+    "locks": {"type": "object", "required": ["bios_password", "absolute", "mdm_autopilot"],
+      "additionalProperties": {"enum": ["clear", "locked", "unchecked"]}},
+    "verdict": {"type": "object", "required": ["status", "problems"],
+      "properties": {"status": {"enum": ["pass", "attention"]}, "problems": {"type": "array"}}},
+    "duration_s": {"type": "number", "maximum": 180}
+  }
+}
