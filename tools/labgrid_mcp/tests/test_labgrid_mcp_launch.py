@@ -1,10 +1,12 @@
 import json
 import os
 import queue
+import re
 import sqlite3
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,57 @@ def wq_db(tmp_path):
     con.commit()
     con.close()
     return str(db)
+
+
+@pytest.fixture
+def lock_ids():
+    """Two identities no other run uses: the lock dir is the real /run/user/<uid>, not a tmp_path."""
+    ids = [f"wq4908-test-{uuid.uuid4().hex[:12]}" for _ in range(2)]
+    yield ids
+    for ident in ids:
+        Path(f"/run/user/{os.getuid()}/labgrid-mcp-launch/{ident}.lock").unlink(missing_ok=True)
+
+
+@pytest.fixture
+def live_ids(wq_db, lock_ids):
+    con = sqlite3.connect(wq_db)
+    con.executemany("INSERT INTO agent_sessions(session_id, base_name) VALUES(?, 'wq4908-test')",
+                    [(ident,) for ident in lock_ids])
+    con.commit()
+    con.close()
+    return lock_ids
+
+
+def _norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+LOCK_PINS = {_norm(n): v for n, v in
+             re.findall(r"^([A-Za-z0-9._-]+)==([^\s\\]+)", L.LOCK_FILE.read_text(), re.M)}
+# Locked packages a Commander shell's PYTHONPATH (/home/lumen/opt/mcp-proxy/lib) also carries.
+POISONED = ("mcp", "idna", "typing-extensions", "anyio", "pydantic")
+
+
+def _add_dist(site, name, version, requires=()):
+    info = site / f"{name.replace('-', '_')}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+                                   + "".join(f"Requires-Dist: {r}\n" for r in requires))
+    (info / "INSTALLER").write_text("pip\n")
+    (info / "RECORD").write_text("")
+
+
+@pytest.fixture
+def poison(tmp_path):
+    """A PYTHONPATH dir that satisfies pip for POISONED at the locked versions, and whose modules
+    kill any process that imports them."""
+    site = tmp_path / "poison"
+    for name in POISONED:
+        _add_dist(site, name, LOCK_PINS[name])
+        mod = site / name.replace("-", "_")
+        mod.mkdir()
+        (mod / "__init__.py").write_text(f"raise ImportError('poisoned {name} from PYTHONPATH')\n")
+    return site
 
 
 # ---------------------------------------------------------------- identity (F2)
@@ -132,6 +185,16 @@ def test_build_env_scrubs_inherited_labgrid_vars():
     assert env["PATH"] == "/usr/bin"
 
 
+def test_build_env_scrubs_python_vars():
+    parent = {"PATH": "/usr/bin", "PYTHONPATH": "/home/lumen/opt/mcp-proxy/lib", "PYTHONHOME": "/h",
+              "PYTHONUSERBASE": "/u", "PYTHONSTARTUP": "/s.py", "PYTHONNOUSERSITE": "",
+              "PYTHONUNBUFFERED": "1"}
+    env = L.build_env(parent, SESSION_A, L.PROFILES["bench"], "127.0.0.1:20408", 30.0)
+    assert {k: v for k, v in env.items() if k.startswith("PYTHON")} == {
+        "PYTHONNOUSERSITE": "1", "PYTHONUNBUFFERED": "1"}
+    assert parent["PYTHONPATH"]  # the caller's mapping is not mutated
+
+
 def test_observer_sets_readonly():
     env = L.build_env({}, SESSION_A, L.PROFILES["observer"], "127.0.0.1:20408", 30.0)
     assert env["LABGRID_MCP_READONLY"] == "1" and env["LABGRID_MCP_ALLOW"] == "read"
@@ -167,6 +230,56 @@ def test_check_venv_refuses_missing_and_stale(tmp_path):
         L.check_venv(tmp_path)
 
 
+def test_check_venv_pip_check_ignores_poisoned_pythonpath(tmp_path, poison, monkeypatch, capfd):
+    """The wq#5098 venv: right stamp, right labgrid-mcp, but mcp was only ever on PYTHONPATH."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-I", "-m", "venv", str(venv)], check=True)
+    site, = venv.glob("lib/python*/site-packages")
+    _add_dist(site, "labgrid-mcp", L.PACKAGE_VERSION, requires=["mcp"])
+    exe = venv / "bin" / "labgrid-mcp"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    (venv / L.STAMP_NAME).write_text(L.lock_sha256() + "\n")
+    healthy = tmp_path / "healthy"
+    subprocess.run([sys.executable, "-I", "-m", "venv", str(healthy)], check=True)
+    monkeypatch.setenv("PIP_PYTHON", str(healthy / "bin" / "python"))
+    monkeypatch.setenv("PYTHONPATH", str(poison))
+    with pytest.raises(L.LaunchError, match="requires mcp, which is not installed"):
+        L.check_venv(venv)
+    _add_dist(site, "mcp", LOCK_PINS["mcp"])
+    assert L.check_venv(venv) == exe
+    assert capfd.readouterr().out == ""  # serve speaks MCP on stdout; pip must not write to it
+
+
+# ---------------------------------------------------------------- identity lock (F2)
+
+def test_lock_dir_comes_from_uid_not_environment(tmp_path, lock_ids, monkeypatch):
+    want = Path(f"/run/user/{os.getuid()}/labgrid-mcp-launch")
+    for var in ("XDG_RUNTIME_DIR", "TMPDIR", "HOME"):
+        monkeypatch.setenv(var, str(tmp_path))
+    assert L.lock_dir() == want
+    fd = L.hold_identity_lock(lock_ids[0])
+    try:
+        assert (want / f"{lock_ids[0]}.lock").is_file() and not list(tmp_path.iterdir())
+        for xdg in (str(tmp_path / "other"), "", None):
+            if xdg is None:
+                monkeypatch.delenv("XDG_RUNTIME_DIR")
+            else:
+                monkeypatch.setenv("XDG_RUNTIME_DIR", xdg)
+            with pytest.raises(L.LaunchError, match="already serving"):
+                L.hold_identity_lock(lock_ids[0])
+        os.close(L.hold_identity_lock(lock_ids[1]))
+    finally:
+        os.close(fd)
+    os.close(L.hold_identity_lock(lock_ids[0]))
+
+
+def test_missing_runtime_dir_refuses_instead_of_falling_back(monkeypatch):
+    monkeypatch.setattr(L.os, "getuid", lambda: 4294900000)
+    with pytest.raises(L.LaunchError, match="/run/user/4294900000"):
+        L.hold_identity_lock(SESSION_A)
+
+
 def test_mcp_config_is_gate_classifiable(capsys):
     assert L.main(["mcp-config", "--profile", "analyst"]) == 0
     servers = json.loads(capsys.readouterr().out)["mcpServers"]
@@ -198,15 +311,14 @@ def test_serve_without_identity_refuses_and_keeps_stdout_clean(wq_db, tmp_path):
 VENV = Path(os.environ.get("LABGRID_MCP_LAUNCH_VENV") or L.DEFAULT_VENV)
 
 
-def _venv_ready():
-    try:
-        L.check_venv(VENV)
-        return True
-    except L.LaunchError:
-        return False
+def _venv_built():
+    """Built from this lock. Not check_venv: a venv that is built but broken must fail these
+    tests, not skip them."""
+    stamp = VENV / L.STAMP_NAME
+    return stamp.is_file() and stamp.read_text().strip() == L.lock_sha256()
 
 
-live = pytest.mark.skipif(not _venv_ready(), reason=f"no built venv at {VENV} (labgrid-mcp-launch install)")
+live = pytest.mark.skipif(not _venv_built(), reason=f"no built venv at {VENV} (labgrid-mcp-launch install)")
 
 
 class McpClient:
@@ -253,8 +365,8 @@ class McpClient:
 
 @live
 @pytest.mark.parametrize("profile", sorted(L.PROFILES))
-def test_live_profile_tool_counts(wq_db, tmp_path, profile):
-    client = McpClient(_launch_env(wq_db, tmp_path, SESSION_A, VENV), profile)
+def test_live_profile_tool_counts(wq_db, live_ids, tmp_path, profile):
+    client = McpClient(_launch_env(wq_db, tmp_path, live_ids[0], VENV), profile)
     try:
         names = client.tool_names()
     finally:
@@ -267,15 +379,23 @@ def test_live_profile_tool_counts(wq_db, tmp_path, profile):
 
 
 @live
-def test_live_one_server_per_identity(wq_db, tmp_path):
-    first = McpClient(_launch_env(wq_db, tmp_path, SESSION_A, VENV), "observer")
+def test_live_one_server_per_identity(wq_db, live_ids, tmp_path):
+    ident, other_ident = live_ids
+    first = McpClient(_launch_env(wq_db, tmp_path, ident, VENV), "observer")
     try:
         assert first.tool_names()  # exec'd and serving, so it holds the identity lock
-        dup = subprocess.run([sys.executable, str(LAUNCHER), "serve", "--profile", "observer"],
-                             env=_launch_env(wq_db, tmp_path, SESSION_A, VENV),
-                             capture_output=True, text=True, timeout=30)
-        assert dup.returncode == 2 and dup.stdout == "" and "already serving" in dup.stderr
-        other = McpClient(_launch_env(wq_db, tmp_path, SESSION_B, VENV), "observer")
+        # a systemd-run worker and a Commander shell differ in XDG_RUNTIME_DIR (wq#5098 D2)
+        for xdg in (str(tmp_path), str(tmp_path / "xdg-bypass"), None):
+            env = _launch_env(wq_db, tmp_path, ident, VENV)
+            env.pop("XDG_RUNTIME_DIR")
+            if xdg:
+                env["XDG_RUNTIME_DIR"] = xdg
+            for cmd in ("serve", "check"):
+                dup = subprocess.run([sys.executable, str(LAUNCHER), cmd, "--profile", "observer"],
+                                     env=env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=30)
+                assert dup.returncode == 2 and dup.stdout == "" and "already serving" in dup.stderr, (xdg, cmd)
+        other = McpClient(_launch_env(wq_db, tmp_path, other_ident, VENV), "observer")
         try:
             assert other.tool_names()
         finally:
@@ -283,8 +403,38 @@ def test_live_one_server_per_identity(wq_db, tmp_path):
     finally:
         first.close()
     # the kernel drops the flock with the dead server; the identity is usable again
-    again = McpClient(_launch_env(wq_db, tmp_path, SESSION_A, VENV), "observer")
+    again = McpClient(_launch_env(wq_db, tmp_path, ident, VENV), "observer")
     try:
         assert again.tool_names()
     finally:
         again.close()
+
+
+@live
+def test_install_and_serve_with_poisoned_python_env(wq_db, live_ids, tmp_path, poison, monkeypatch):
+    """wq#5098 D1. Downloads the locked wheels (pip cache or PyPI)."""
+    venv = tmp_path / "venv"
+    monkeypatch.setenv("PYTHONPATH", str(poison))
+    monkeypatch.setenv("PYTHONHOME", str(poison))
+    monkeypatch.setenv("PYTHONUSERBASE", str(poison))
+    assert L.main(["--venv", str(venv), "install"]) == 0
+    out = subprocess.run([str(venv / "bin/python"), "-I", "-c",
+                          "import importlib.metadata as m, json; "
+                          "print(json.dumps([[d.name, d.version] for d in m.distributions()]))"],
+                         env={}, check=True, capture_output=True, text=True).stdout
+    got = {_norm(n): v for n, v in json.loads(out)}
+    got.pop("pip")
+    assert got == LOCK_PINS
+
+    monkeypatch.delenv("PYTHONHOME")  # would kill the launcher's own interpreter before main()
+    client = McpClient(_launch_env(wq_db, tmp_path, live_ids[0], venv), "observer")
+    try:
+        assert client.tool_names() == READ_TOOLS
+        env = dict(e.split("=", 1) for e in
+                   Path(f"/proc/{client.proc.pid}/environ").read_text().split("\0") if "=" in e)
+        assert {k: v for k, v in env.items() if k in L.PYTHON_LEAKS | {"PYTHONNOUSERSITE"}} == {
+            "PYTHONNOUSERSITE": "1"}
+        maps = Path(f"/proc/{client.proc.pid}/maps").read_text()
+        assert str(venv) in maps and str(poison) not in maps
+    finally:
+        client.close()

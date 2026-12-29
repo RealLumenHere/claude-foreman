@@ -7,14 +7,17 @@ Installed as `/home/lumen/bin/labgrid-mcp-launch` (symlink to `labgrid_mcp_launc
 | Check at `serve` | Refuses when |
 |---|---|
 | Identity | `WQ_AGENT` unset, not a registered wq session, and not the holder of a claimed ticket |
-| One server per identity | another `labgrid-mcp` already holds `$XDG_RUNTIME_DIR/labgrid-mcp-launch/<id>.lock` |
+| One server per identity | another `labgrid-mcp` already holds `/run/user/<uid>/labgrid-mcp-launch/<id>.lock` (uid from `getuid()`, never `XDG_RUNTIME_DIR`), or `/run/user/<uid>` does not exist |
 | Coordinator | not a loopback or tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48) IP literal or `localhost` |
 | Acquire timeout | outside (0, 30] s |
-| Venv | missing, not built from the current `requirements.lock`, or not labgrid-mcp 0.1.5 |
+| Venv | missing, not built from the current `requirements.lock`, not labgrid-mcp 0.1.5, or failing `pip check` |
 
 The server then runs with `LG_USERNAME=<WQ_AGENT>`, `LG_HOSTNAME=wq-<WQ_AGENT>` (labgrid owner
 `wq-<id>/<id>`, which the lease janitor wq#4907 can map back to a wq worker) and every inherited
-`LG_*`/`LABGRID_MCP_*` variable dropped.
+`LG_*`/`LABGRID_MCP_*` variable dropped. `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`,
+`PYTHONSTARTUP` and `PIP_PYTHON` are dropped and `PYTHONNOUSERSITE=1` is set for the server and for `install`, so
+only the hash-locked venv supplies packages (a Commander shell exports a `PYTHONPATH` that has its
+own `mcp`; wq#5098).
 
 | Profile | Env | Tools |
 |---|---|---|
@@ -45,4 +48,6 @@ from inside a wq session and prints the env it would hand the server.
 python3 -m pytest -q tools/labgrid_mcp/tests
 ```
 
-The live tests (tool counts per profile, one server per identity) skip unless the venv is built.
+The live tests (tool counts per profile, one server per identity, install and serve under a
+poisoned `PYTHONPATH`) skip unless the default venv is built from the current lock. The install
+test builds a second venv in a temp dir and downloads any wheel missing from the pip cache.

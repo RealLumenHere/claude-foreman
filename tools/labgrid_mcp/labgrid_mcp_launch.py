@@ -31,7 +31,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -55,6 +54,13 @@ TAILNET_NETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7
 # labgrid_mcp.policy.Category values that no agent profile may carry.
 FORBIDDEN_CATEGORIES = frozenset({"ssh", "flash", "metadata", "place_delete"})
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# Interpreter variables that let the caller's shell pick what the venv's python imports (wq#5098
+# D1). A Commander shell exports PYTHONPATH=/home/lumen/opt/mcp-proxy/lib: pip then counts that
+# dir's mcp/idna/... as installed and leaves them out of the venv, and the server imports them
+# ahead of the hash-locked copies. PIP_PYTHON makes pip install into, or check, another interpreter
+# (pip honours it even under --isolated).
+PYTHON_LEAKS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP", "PIP_PYTHON"})
 
 
 @dataclass(frozen=True)
@@ -141,13 +147,20 @@ def check_acquire_timeout(raw):
     return value
 
 
+def hermetic_env(base_env):
+    """Env for every process that runs the venv's python: only the venv supplies packages."""
+    env = {k: v for k, v in base_env.items() if k not in PYTHON_LEAKS}
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
 def build_env(base_env, ident, profile, coordinator, acquire_timeout):
-    """Child env: inherited LG_*/LABGRID_MCP_* dropped (a stray LABGRID_MCP_ALLOW=ssh or
-    LABGRID_MCP_SSH_KEYFILE must not reach the server), then set from the profile only."""
+    """Child env: hermetic_env, minus inherited LG_*/LABGRID_MCP_* (a stray LABGRID_MCP_ALLOW=ssh
+    or LABGRID_MCP_SSH_KEYFILE must not reach the server), then set from the profile only."""
     leaked = FORBIDDEN_CATEGORIES.intersection(profile.allow)
     if leaked:
         raise LaunchError(f"profile allows forbidden categories {sorted(leaked)}")
-    env = {k: v for k, v in base_env.items() if not k.startswith(("LG_", "LABGRID_MCP_"))}
+    env = {k: v for k, v in hermetic_env(base_env).items() if not k.startswith(("LG_", "LABGRID_MCP_"))}
     env.update({
         "LG_USERNAME": ident,
         "LG_HOSTNAME": f"wq-{ident}",  # owner shows as wq-<id>/<id>; the lease janitor keys on it
@@ -183,15 +196,40 @@ def check_venv(venv):
     dists = sorted(p.name for p in venv.glob("lib/python*/site-packages/labgrid_mcp-*.dist-info"))
     if dists != [f"labgrid_mcp-{PACKAGE_VERSION}.dist-info"]:
         raise LaunchError(f"{venv} has {dists or 'no labgrid_mcp'}, want {PACKAGE}=={PACKAGE_VERSION}")
+    pip_check(venv)
     return exe
 
 
-def hold_identity_lock(ident, env):
+def pip_check(venv):
+    """Refuse a venv whose packages lack a dependency. Output is captured and stdin closed: under
+    `serve` both belong to the MCP client."""
+    try:
+        r = subprocess.run([str(venv / "bin" / "python"), "-m", "pip", "--disable-pip-version-check", "check"],
+                           env=hermetic_env(os.environ), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise LaunchError(f"cannot run pip check in {venv}: {e}") from e
+    if r.returncode != 0:
+        raise LaunchError(f"{venv} fails pip check; rebuild: {LAUNCH_BIN} install --force\n{r.stdout.strip()}")
+
+
+def lock_dir():
+    """/run/user/<uid>/labgrid-mcp-launch, from getuid() and never from the environment (wq#5098
+    D2): a systemd-run worker has XDG_RUNTIME_DIR and a Commander shell does not, and two lock
+    dirs let two servers hold one identity. Refuses rather than falling back, for the same reason."""
+    path = Path(f"/run/user/{os.getuid()}") / "labgrid-mcp-launch"
+    try:
+        path.mkdir(mode=0o700, exist_ok=True)
+    except OSError as e:
+        raise LaunchError(f"cannot use identity lock dir {path}: {e}; the user runtime dir must "
+                          f"exist (loginctl enable-linger) and be visible to this process") from e
+    return path
+
+
+def hold_identity_lock(ident):
     """One server per identity (pilot F2). The flock lives on an inheritable fd, so it is held
     by labgrid-mcp itself after exec and released by the kernel when that process dies."""
-    lock_dir = Path(env.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "labgrid-mcp-launch"
-    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = lock_dir / f"{ident}.lock"
+    path = lock_dir() / f"{ident}.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -215,14 +253,14 @@ def prepare(args, env):
 def cmd_serve(args):
     env = dict(os.environ)
     ident, exe, child_env = prepare(args, env)
-    hold_identity_lock(ident, env)
+    hold_identity_lock(ident)
     os.execve(exe, [str(exe)], child_env)
 
 
 def cmd_check(args):
     env = dict(os.environ)
     ident, exe, child_env = prepare(args, env)
-    os.close(hold_identity_lock(ident, env))
+    os.close(hold_identity_lock(ident))
     shown = {k: v for k, v in sorted(child_env.items()) if k.startswith(("LG_", "LABGRID_MCP_"))}
     print(json.dumps({"ok": True, "profile": args.profile, "expected_tools": PROFILES[args.profile].tools,
                       "exe": str(exe), "env": shown}, indent=2))
@@ -254,11 +292,12 @@ def cmd_install(args):
         backup = venv.with_name(f"{venv.name}.bak.{time.strftime('%Y%m%d_%H%M%S')}")
         venv.rename(backup)
         print(f"previous venv moved to {backup}")
+    env = hermetic_env(os.environ)
     try:
-        subprocess.run([args.python, "-m", "venv", str(venv)], check=True)
+        subprocess.run([args.python, "-m", "venv", str(venv)], check=True, env=env)
         subprocess.run([str(venv / "bin" / "python"), "-m", "pip", "install", "--no-input",
                         "--disable-pip-version-check", "--require-hashes", "--no-deps",
-                        "--only-binary", ":all:", "-r", str(LOCK_FILE)], check=True)
+                        "--only-binary", ":all:", "-r", str(LOCK_FILE)], check=True, env=env)
         (venv / STAMP_NAME).write_text(lock_sha256() + "\n")
         check_venv(venv)
     except (subprocess.CalledProcessError, OSError, LaunchError):
