@@ -1,0 +1,19 @@
+[Unit]
+Description=LibreChat RAG API
+Requires=chat-vectordb.service
+After=chat-vectordb.service
+
+[Container]
+# librechat-rag-api-dev-lite (digest of :latest, 2026-12-29). Add RAG_API_URL=http://chat-rag:8000 to librechat.env
+Image=registry.librechat.ai/librechat-ai/librechat-rag-api-dev-lite@sha256:c6803081e402eaa7795f1ee572a16bf8fcad4fefd04546f631c2d915e88d0a36
+ContainerName=chat-rag
+Network=chat.network
+EnvironmentFile=%h/.config/librechat/rag.env
+Environment=DB_HOST=chat-vectordb RAG_PORT=8000 EMBEDDINGS_PROVIDER=openai EMBEDDINGS_MODEL=lumen-embed
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,24 @@
+[Unit]
+Description=LibreChat
+Requires=chat-mongo.service
+After=chat-mongo.service
+
+[Container]
+# librechat:v0.8.9
+Image=registry.librechat.ai/librechat-ai/librechat@sha256:4a3967a47031c1fdba8302a6a341be7671101e40b617f7934ba25aac69fcea2b
+ContainerName=librechat
+Network=chat.network
+PublishPort=127.0.0.1:3080:3080
+EnvironmentFile=%h/.config/librechat/librechat.env
+Volume=%h/.config/librechat/librechat.yaml:/app/librechat.yaml:ro
+Volume=chat-images.volume:/app/client/public/images
+Volume=chat-uploads.volume:/app/uploads
+Volume=chat-logs.volume:/app/logs
+Volume=chat-data.volume:/app/data
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,25 @@
+[Unit]
+Description=Open WebUI
+Requires=openwebui-db.service
+After=openwebui-db.service
+
+[Container]
+# open-webui:v0.14.3
+Image=ghcr.io/open-webui/open-webui@sha256:49abb55aed2a250949a39c37078a997b8ab3df6a4dee1affc3e52f706349d076
+ContainerName=openwebui
+Network=chat.network
+PublishPort=127.0.0.1:3080:8080
+# owui.env: DATABASE_URL WEBUI_SECRET_KEY OPENAI_API_KEY RAG_OPENAI_API_KEY (both = the scoped LiteLLM key)
+# OPENAI_API_BASE_URL RAG_OPENAI_API_BASE_URL (both = the gateway's /v1 address)
+EnvironmentFile=%h/.config/openwebui/owui.env
+# Without ENABLE_PERSISTENT_CONFIG=False, env vars only seed the DB on first boot and are ignored afterwards.
+Environment=ENABLE_PERSISTENT_CONFIG=False ENABLE_OLLAMA_API=False
+Environment=RAG_EMBEDDING_ENGINE=openai RAG_EMBEDDING_MODEL=lumen-embed
+Volume=openwebui.volume:/app/backend/data
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=MongoDB for LibreChat
+
+[Container]
+# mongo:7.0 (7.0.50)
+Image=docker.io/library/mongo@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208
+ContainerName=chat-mongo
+Network=chat.network
+Volume=chat-mongo.volume:/data/db
+Exec=mongod --noauth --bind_ip_all
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

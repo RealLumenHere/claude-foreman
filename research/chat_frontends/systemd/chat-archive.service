@@ -1,0 +1,6 @@
+[Unit]
+Description=Archive self-hosted chats to Postgres and git
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/chat-archive librechat

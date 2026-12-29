@@ -1,0 +1,18 @@
+[Unit]
+Description=pgvector for LibreChat RAG
+
+[Container]
+# pgvector/pgvector:pg16
+Image=docker.io/pgvector/pgvector@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+ContainerName=chat-vectordb
+Network=chat.network
+# rag.env: POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD RAG_OPENAI_API_KEY RAG_OPENAI_BASEURL JWT_SECRET (same value as librechat.env)
+EnvironmentFile=%h/.config/librechat/rag.env
+Volume=chat-vectordb.volume:/var/lib/postgresql/data
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
