@@ -1,14 +1,15 @@
 # Dell Edge Gateway 5200 with a Core i9-9900T: bring-up, power caps and fleet role
 
-*Research playbook, 2026-12-28; revised 2026-12-29 for the purchased parts. Target OS: Ubuntu or Xubuntu 26.04 LTS, full (never minimized) install, systemd. On Debian, `turbostat` is in `linux-cpupower` and package versions differ.*
+*Research playbook, 2026-12-28; revised 2026-12-29 for the purchased parts, PTM7950 and undervolting. Target OS: Ubuntu or Xubuntu 26.04 LTS, full (never minimized) install, systemd. On Debian, `turbostat` is in `linux-cpupower` and package versions differ.*
 
 **Evidence level.** Desk research plus read-only checks on Lumen, Anubis and Maksoor. Nothing here has run on the gateway, which has no OS or address yet. Units pass `systemd-analyze verify`; scripts pass `shellcheck` and ran against mock sensors. *(mine)* marks engineering judgement, not a vendor limit. Commands run as root on the gateway unless stated.
 
 ## Bottom line
 
-- **Cap the CPU at 30 W, not 35 W.** Dell rates this chassis for 0–50 °C without airflow only with CPU power limited to 30 W. The full 0–60 °C rating needs 0.6 m/s of air across it [1].
+- **Aim for stock 35 W and let the soak decide.** Dell's 30 W limit without airflow covers rooms up to 50 °C [1]. A 25 °C room leaves far more margin, so 35 W will probably hold. If it does not, fall back to 30 W.
+- **PTM7950 and undervolting help, but neither removes watts at the cap.** PTM7950 lowers die temperature. An undervolt buys clock speed for the same watts. Sections 2.3 and 3.6.
 - **Set the cap twice:** in BIOS as the backstop, and in systemd so it is visible and tunable.
-- **Do not run stock `thermald`.** From its source, it will raise a 30 W cap to 35 W after its first thermal event. Section 3.5 has the fix.
+- **Do not run stock `thermald` with a cap below 35 W.** From its source, it restores 35 W after its first thermal event. Section 3.5 has the fix.
 - **Best role: Postgres/pgvector and orchestration state hub**, starting as a streaming standby for `lumen-pgvector`, with a capped reranker/embedding service beside it. **Worst role: build runner**, because its load is sustained and all-core.
 
 ## 1. Facts that change the plan
@@ -16,7 +17,7 @@
 | Fact | Consequence |
 |---|---|
 | Dell lists only the i7-9700TE, i5-9500TE and i3-9100TE [1] | The 9900T is off-list. The soak test is the qualification. |
-| Stock limits: PL1 35 W, PL2 1.25 × PL1 = 43.75 W, Tau 28 s [2][3] | Bursts can run about 14 W over Dell's no-airflow figure. |
+| Stock limits: PL1 35 W, PL2 1.25 × PL1 = 43.75 W, Tau 28 s [2][3] | Fine at room temperature if the soak passes; about 14 W over Dell's 50 °C no-airflow figure. |
 | 9900T: Tjmax 100 °C, configurable TDP-down 25 W at 1.6 GHz, no ECC [4] | 25 W is a supported operating point. Memory errors will be silent. |
 | M.2 is Socket 2, key B or B+M, with SATA, USB and two PCIe lanes [1] | **Bought: Intel D3-S4510 240 GB (SSDSCKKB240G8), M.2 2280 SATA.** Its pinout lists both key notches, so it should fit; check for two notches. It is not NVMe, so `nvme` tooling does not apply. |
 | The S4510 draws 2.8 W at most, runs at 0–70 °C, and has power-loss protection and 0.85 PB of write endurance [21] | Good match for a sealed box; about 465 GB of writes a day for five years. |
@@ -60,7 +61,9 @@ Any single error fails the kit; without ECC there is no second warning.
 
 The unit weighs 4.7 kg [1], about 4.2 kJ/K if treated as aluminium. At roughly 0.5 K/W to ambient, equilibrium takes near three hours *(mine, order of magnitude only)*. **A 20-minute stress test proves nothing here.**
 
-**Before stage A, set the BIOS caps (3.1) and install the cap service (3.3).** Keep `thermald` masked throughout, so the result shows what the cap alone can hold.
+**PTM7950 between CPU and chassis.** Its rated impedance is 0.04–0.08 °C·cm²/W [24]. At 35 W that is a drop of about 1.6 °C even if all the heat crossed an area the size of the die *(mine)*. So it nearly removes that interface as a concern, and it should not pump out over years. It does nothing for chassis-to-air heat flow, which sets the long-run limit here. It also flows to under 0.05 mm and wants 30–40 psi [25], so **it cannot replace a thick gap pad.** If the factory interface was a pad, check that the CPU actually touches the heatsink. It softens at 45 °C, so judge temperatures only after stage A.
+
+**Before stage A, set the BIOS caps (3.1) and install the cap service (3.3).** Keep `thermald` masked and the CPU at stock voltage throughout, so the result shows what the hardware alone can hold.
 
 Mount the box as it will live. Dell asks for 63.5 mm of clearance [1] and, on a wall, the front I/O panel facing down [9].
 
@@ -111,9 +114,9 @@ Run in order, inside `tmux`:
 
 | Stage | Cap | Command |
 |---|---|---|
-| A | 25 W (hot profile) | `egw-soak 60 --cpu 16 --cpu-method matrixprod --verify` |
-| B | 30 W (default) | `egw-soak 180 --cpu 16 --cpu-method matrixprod --verify` |
-| C | 30 W (default) | `egw-soak 60 --cpu 12 --vm 4 --vm-bytes 60% --hdd 1 --temp-path /var/tmp` |
+| A | 30 W (still-air) | `egw-soak 180 --cpu 16 --cpu-method matrixprod --verify` |
+| B | 35 W (stock) | `egw-soak 180 --cpu 16 --cpu-method matrixprod --verify` |
+| C | the highest that passed | `egw-soak 60 --cpu 12 --vm 4 --vm-bytes 60% --hdd 1 --temp-path /var/tmp` |
 
 | Signal | Pass *(mine)* | Hard limit |
 |---|---|---|
@@ -123,7 +126,7 @@ Run in order, inside `tmux`:
 | Boot SSD | ≤ 60 °C | 70 °C operating maximum [21] |
 | Centre of exposed base (IR or probe) | ≤ 60 °C | 75 °C, specified at 0.6 m/s [1] |
 
-Record room temperature with each run. For a first August estimate, add the difference between today's room and the hottest expected one.
+Record room temperature with each run. For a first August estimate, add the difference between today's room and the hottest expected one. **If stage B passes with that added, run stock 35 W.**
 
 ### 2.4 Boot SSD health and heat soak
 
@@ -146,7 +149,7 @@ If the SSD runs hot:
 
 ### 3.1 BIOS first
 
-Under Advanced → CPU Configuration [2]: Power Limit 1 Override **Enabled**, Power Limit 1 **30000** (milliwatts), time window **8**, Power Limit 2 Override **Enabled**, Power Limit 2 **35000**. Leave TCC Activation Offset at 0. Under Power Management, set State After G3 to **Power On** so the node returns after an outage [10].
+Under Advanced → CPU Configuration [2]: Power Limit 1 Override **Enabled**, Power Limit 1 **30000** (milliwatts), time window **8**, Power Limit 2 Override **Enabled**, Power Limit 2 **35000**. If stage B earns stock power, set both overrides back to Disabled. Leave TCC Activation Offset at 0. Under Power Management, set State After G3 to **Power On** so the node returns after an outage [10].
 
 If a later sysfs write fails with a permission error, firmware has locked the register and the kernel logs `locked by BIOS` [11]. BIOS is then the only control, which is safe.
 
@@ -154,15 +157,15 @@ If a later sysfs write fails with a permission error, firmware has locked the re
 
 | Profile | PL1 | PL2 | Tau | Use when |
 |---|---|---|---|---|
-| hot | 25 W | 30 W | 8 s | closet, room above 35 °C, or SSD limits reached |
-| **default** | **30 W** | **35 W** | **8 s** | still air, Dell's no-airflow limit |
-| airflow | 35 W | 44 W | 28 s | a fan delivers a measured 0.6 m/s or more |
+| **stock (target)** | **35 W** | **44 W** | **28 s** | stage B passed with summer margin |
+| still-air | 30 W | 35 W | 8 s | stage A; rooms that can exceed 35 °C; or stage B failed |
+| hot | 25 W | 30 W | 8 s | sealed closet, or SSD limits reached |
 
 PL1 decides chassis temperature; PL2 and Tau decide junction spikes. Settling takes three to five times Tau [3], so wait 40 s before judging a change.
 
 ### 3.3 systemd service (recommended)
 
-`/etc/default/egw-powercap`:
+`/etc/default/egw-powercap` (starts at still-air; use 35, 44 and 28 for stage B):
 
 ```ini
 PL1_W=30
@@ -245,7 +248,7 @@ w /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw - - - - 35000000
 
 ### 3.5 thermald without the cap-raising trap
 
-Ubuntu 26.04 ships `thermald` 2.5.11 with `--adaptive`, which ignores XML when firmware thermal tables exist. Without those tables, its RAPL code [12] treats the zone's advertised maximum (TDP) as the uncooled state. It cuts PL1 during a thermal event, then **restores to 35 W, not 30 W**. Setting `MinState` for `rapl_controller` replaces that value. This is from the source, so prove it with the forced trip in section 7.
+Ubuntu 26.04 ships `thermald` 2.5.11 with `--adaptive`, which ignores XML when firmware thermal tables exist. Without those tables, its RAPL code [12] treats the zone's advertised maximum (TDP) as the uncooled state. It cuts PL1 during a thermal event, then **restores to 35 W**. That is harmless at stock and wrong for any lower cap. Setting `MinState` for `rapl_controller` replaces that value. This is from the source, so prove it with the forced trip in section 7.
 
 `/etc/thermald/egw5200.xml`:
 
@@ -307,7 +310,41 @@ ExecStart=
 ExecStart=/usr/sbin/thermald --systemd --dbus-enable --ignore-default-control --config-file /etc/thermald/egw5200.xml
 ```
 
-Then run `systemctl unmask thermald && systemctl daemon-reload && systemctl restart thermald`. Keep `MinState` equal to PL1 whenever the profile changes. If the boot drive is ever swapped, update the model in `egw-ssdtemp`. Leaving `thermald` masked is acceptable: the RAPL cap and the CPU's own throttling remain.
+Then run `systemctl unmask thermald && systemctl daemon-reload && systemctl restart thermald`. **Keep `MinState` equal to PL1:** 35000000 on the stock profile. If the boot drive is ever swapped, update the model in `egw-ssdtemp`. Leaving `thermald` masked is acceptable: the RAPL cap and the CPU's own throttling remain.
+
+### 3.6 Undervolting: what it buys and what it risks
+
+Under all-core load this CPU always runs into PL1. An undervolt therefore gives **more clock at the same watts, not less heat**. Dynamic power follows voltage squared, so −50 to −80 mV at about 0.85 V saves roughly 11–18% *(mine)*. In effect, 30 W undervolted would perform about like 35 W stock. Below the cap, it does save power.
+
+**It may be locked.** Dell's BIOS lists no voltage control [2], and Intel provides none for non-K parts [26]. Linux tools use MSR 0x150, which many vendors locked after Plundervolt. A BIOS update could add that lock, so check before updating. Raw MSR writes also need Secure Boot off, and they taint the kernel [27].
+
+```bash
+apt install msr-tools python3-venv && modprobe msr
+rdmsr -f 20:20 0x194                  # 1 = locked by firmware: stop here
+python3 -m venv /opt/undervolt && /opt/undervolt/bin/pip install undervolt
+/opt/undervolt/bin/undervolt --core -30 --cache -30 && /opt/undervolt/bin/undervolt --read
+```
+
+If the readback stays at 0, it is locked. **Do not patch hidden BIOS variables to unlock it:** a wrong offset can brick the board.
+
+If it works, keep core and cache equal and step by 10 mV. At each step run `stress-ng --cpu 16 --cpu-method all --verify` for 30 minutes, then the same with `--cpu 1`, because light load reaches 4.4 GHz. At the first error, crash or `mce` line, back off 30 mV and repeat stage C.
+
+**Recommendation: leave it at stock voltage while this node holds Postgres.** A marginal undervolt can miscompute without crashing, there is no ECC to notice, and the database is not CPU-bound. Use it if stage B fails and 30 W proves too slow, or if the role becomes compute. This unit waits two minutes after boot, and adding `egw.noundervolt` to the GRUB line skips it:
+
+```ini
+# /etc/systemd/system/egw-undervolt.service   replace -50 with the validated value
+[Unit]
+Description=Apply validated CPU undervolt
+ConditionKernelCommandLine=!egw.noundervolt
+
+[Service]
+Type=exec
+ExecStartPre=/usr/sbin/modprobe msr
+ExecStart=/bin/sh -c 'sleep 120 && exec /opt/undervolt/bin/undervolt --core -50 --cache -50'
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ## 4. Idle power and management-engine hygiene
 
@@ -362,7 +399,7 @@ After 24 hours idle, `cat /sys/devices/system/clocksource/clocksource0/current_c
 
 ### Trade-off
 
-| Role | Fit at 30 W, fanless | Fleet value | Main risk | Verdict |
+| Role | Fit, fanless | Fleet value | Main risk | Verdict |
 |---|---|---|---|---|
 | Postgres/pgvector and orchestrator state hub | **Strong.** RAM-bound, bursty, low average CPU | **High.** Moves state off a crowded host | No ECC; needs mirrored SSDs | **Primary** |
 | Embedding/reranker server | **Fair.** Small models suit it; no VNNI | **Medium.** Gives the reranker a home | Bulk re-embeds are sustained load | **Co-tenant, capped** |
@@ -395,14 +432,14 @@ Run the reranker with `Slice=inference.slice` and 6–8 threads. The recorded ba
 ## 7. Go-live gates
 
 1. Adapter polarity metered and leads tug-tested; SSD passes its long self-test; four clean memtest passes.
-2. BIOS caps set; `egw-powercap check` passes after a cold boot.
+2. Power profile chosen from stage B; `egw-powercap check` passes after a cold boot.
 3. Stages A–C pass, with logs and room temperature kept.
-4. `thermald` drop-in active and the cap still at 30 W after a forced trip. Lower the CPU trip to 60000, load the box, let it cool, then check.
+4. `thermald` drop-in active and the cap still at its set value after a forced trip. Lower the CPU trip to 60000, load the box, let it cool, then check.
 5. AMT ports closed from another node; clocksource still `tsc` after 24 hours.
 6. Watchdog enabled as on Anubis (`iTCO_wdt`, `RuntimeWatchdogSec=120s`); node registered in fleet state.
 7. Seven days as a standby with zero `CoreThr` and the SSD at or below 60 °C.
 
-**Still unknown until bench day:** whether firmware locks the RAPL register, sustained clocks at each cap, M.2 clearance to the lid, and wall power.
+**Still unknown until bench day:** whether firmware locks the RAPL register, whether voltage control is locked, sustained clocks at each cap, M.2 clearance to the lid, and wall power.
 
 ## Sources
 
@@ -429,3 +466,7 @@ Run the reranker with `Slice=inference.slice` and 6–8 threads. The recorded ba
 21. Intel, D3-S4510 M.2 product specification 338122-001: https://www.ssd.group/wp-content/uploads/2022/07/V-49100094-000-d3-s4510-m-2-avd-prod-spec-338122-001us.pdf
 22. Dell, same guide, Attach the DC power connector: https://www.dell.com/support/manuals/en-hn/dell-edge-gateway-5200/egw-5200-users-guide/attach-the-dc-power-connector?guid=guid-7e8a918b-a12f-4847-bdc3-5b55987e44b0&lang=en-us
 23. Dell, EGW-5200 Service Manual: https://www.manualslib.com/manual/2574402/Dell-Emc-Edge-Gateway-5200.html
+24. Honeywell/Solstice PTM7950 product data: https://ws.solstice.com/us/en/products/advanced-semiconductor-materials/thermal-management/phase-change-materials/ptm7950
+25. Krayden, PTM7950 application notes: https://www.krayden.com/products/solstice-ptm7950
+26. Intel, undervolting locked processors: https://www.intel.com/content/www/us/en/support/articles/000094707/processors.html
+27. Linux `arch/x86/kernel/msr.c` (lockdown and taint), coreboot `intelblocks/msr.h` (lock bit 20 of 0x194), and linvolt's notes on firmware locks: https://github.com/Valranir/linvolt
