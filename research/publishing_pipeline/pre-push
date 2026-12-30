@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# git pre-push: gate every commit not yet on a remote. Install the gate OUTSIDE the repo.
+set -euo pipefail
+G=${GATE:-$HOME/.local/lib/publish-gate/gate.sh}
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+while read -r ref sha _ _; do
+  [[ $sha =~ ^0+$ ]] && continue                        # branch deletion
+  for c in $(git rev-list "$sha" --not --remotes); do
+    d=$tmp/$c; mkdir "$d"
+    mapfile -t p < <(git ls-tree --name-only "$c" content static data)
+    ((${#p[@]})) && git archive "$c" "${p[@]}" | tar -x -C "$d"
+    { echo "$ref"; git log -1 --format=%B "$c"; } > "$d/message.txt"
+    "$G" "$d" || { echo "push blocked at ${c:0:9}" >&2; exit 1; }
+  done
+done
